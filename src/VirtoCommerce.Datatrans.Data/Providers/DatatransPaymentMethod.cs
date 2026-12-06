@@ -23,6 +23,9 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
     public override PaymentMethodType PaymentMethodType => PaymentMethodType.Standard;
     public override PaymentMethodGroupType PaymentMethodGroupType => PaymentMethodGroupType.BankCard;
 
+    private const string AuthenticatedStatus = "authenticated";
+    private const string PaymentTransactionType = "payment";
+
     #region Overrides
 
     public override Task<ValidatePostProcessRequestResult> ValidatePostProcessRequestAsync(NameValueCollection queryString, CancellationToken cancellationToken = default)
@@ -64,6 +67,14 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
 
     public override async Task<PostProcessPaymentRequestResult> PostProcessPaymentAsync(PostProcessPaymentRequest request, CancellationToken cancellationToken = default)
     {
+        var order = (CustomerOrder)request.Order;
+        var payment = (PaymentIn)request.Payment;
+
+        if (IsApproved(payment.PaymentStatus))
+        {
+            return PaymentAlreadyApproved(order, payment);
+        }
+
         var transactionId = request.Parameters?.Get("transactionId")
             ?? request.Parameters?.Get("datatransTrxId");
 
@@ -78,17 +89,24 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
 
         var transaction = await datatransClient.GetTransactionAsync(transactionId, cancellationToken);
 
-        if (transaction.Status is "authenticated")
+        if (transaction.Status is AuthenticatedStatus)
         {
-            transaction.Refno = Guid.NewGuid().ToString("N").ToLower();
+            if (!await IsPaymentTransaction(transaction, request))
+            {
+                return PaymentTransactionMismatch();
+            }
+
             var authorizeRequest = await CreateAuthorizeRequest(transaction, request);
             await datatransClient.AuthorizeAuthenticatedAsync(transactionId, authorizeRequest, cancellationToken);
 
             transaction = await datatransClient.GetTransactionAsync(transactionId, cancellationToken);
         }
 
-        var order = (CustomerOrder)request.Order;
-        var payment = (PaymentIn)request.Payment;
+        if (IsApproved(ConvertStatus(transaction.Status)) && !await IsPaymentTransaction(transaction, request))
+        {
+            return PaymentTransactionMismatch();
+        }
+
         var result = GetDatatransPostResult(transaction, order, payment);
 
         return result;
@@ -280,7 +298,7 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
 
         var result = AbstractTypeFactory<DatatransInitRequest>.TryCreateInstance();
 
-        var currency = payment.Currency.EmptyToNull() ?? order.Currency;
+        var currency = GetCurrency(order, payment);
 
         result.Amount = await ToMinorUnits(currency, payment.Sum);
         result.Currency = currency;
@@ -300,7 +318,7 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
             result.Language = MapToDatatransLanguage(request.CultureName.EmptyToNull() ?? store.DefaultLanguage);
 
             // Lightbox uses redirect object instead of returnUrl/returnMethod
-            result.Refno = order.Number ?? order.Id;
+            result.Refno = GetRefno(order);
 
             var paymentMethodsSetting = Settings.GetValue<string>(ModuleConstants.Settings.General.LightboxPaymentMethods);
             if (!paymentMethodsSetting.IsNullOrEmpty())
@@ -361,14 +379,49 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
         return Task.FromResult(result);
     }
 
-    protected virtual Task<DatatransAuthorizeAuthenticatedRequest> CreateAuthorizeRequest(DatatransTransaction transaction, PostProcessPaymentRequest request)
+    protected virtual async Task<DatatransAuthorizeAuthenticatedRequest> CreateAuthorizeRequest(DatatransTransaction transaction, PostProcessPaymentRequest request)
     {
+        var order = (CustomerOrder)request.Order;
+        var payment = (PaymentIn)request.Payment;
+
         var result = AbstractTypeFactory<DatatransAuthorizeAuthenticatedRequest>.TryCreateInstance();
 
-        result.Amount = transaction.Detail.Authorize.Amount;
-        result.Refno = transaction.Refno;
+        result.Amount = await ToMinorUnits(GetCurrency(order, payment), payment.Sum);
+        result.Refno = GetRefno(order);
 
-        return Task.FromResult(result);
+        return result;
+    }
+
+    /// <summary>
+    /// The merchant reference (refno) that binds a Datatrans transaction to the order.
+    /// It is sent when the transaction is initialized (Lightbox) or authorized (Secure Fields)
+    /// and must match before a transaction approves the payment.
+    /// </summary>
+    protected virtual string GetRefno(CustomerOrder order)
+    {
+        return order.Number ?? order.Id;
+    }
+
+    /// <summary>
+    /// Checks that the Datatrans transaction was made for this payment: a payment transaction
+    /// with the order's reference and exactly the payment's amount and currency.
+    /// An authenticated transaction is not authorized yet, so it may have no reference or amount.
+    /// </summary>
+    protected virtual async Task<bool> IsPaymentTransaction(DatatransTransaction transaction, PostProcessPaymentRequest request)
+    {
+        var order = (CustomerOrder)request.Order;
+        var payment = (PaymentIn)request.Payment;
+
+        var currency = GetCurrency(order, payment);
+        var authorizedAmount = transaction.Detail?.Authorize?.Amount;
+        var isAuthenticated = transaction.Status is AuthenticatedStatus;
+
+        var isPayment = transaction.Type.EqualsIgnoreCase(PaymentTransactionType);
+        var isSameCurrency = transaction.Currency.EqualsIgnoreCase(currency);
+        var isSameRefno = transaction.Refno == GetRefno(order) || (isAuthenticated && transaction.Refno.IsNullOrEmpty());
+        var isSameAmount = authorizedAmount == await ToMinorUnits(currency, payment.Sum) || (isAuthenticated && authorizedAmount is null);
+
+        return isPayment && isSameCurrency && isSameRefno && isSameAmount;
     }
 
     #endregion
@@ -413,6 +466,16 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
         }
 
         return _datatransLanguages.Contains(code) ? code : null;
+    }
+
+    private static string GetCurrency(CustomerOrder order, PaymentIn payment)
+    {
+        return payment.Currency.EmptyToNull() ?? order.Currency;
+    }
+
+    private static bool IsApproved(PaymentStatus status)
+    {
+        return status is PaymentStatus.Authorized or PaymentStatus.Paid;
     }
 
     private static string GetTransactionId(PaymentRequestBase context)
@@ -510,6 +573,26 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
         return result;
     }
 
+    private static PostProcessPaymentRequestResult PaymentAlreadyApproved(CustomerOrder order, PaymentIn payment)
+    {
+        return new PostProcessPaymentRequestResult
+        {
+            NewPaymentStatus = payment.PaymentStatus,
+            OrderId = order.Id,
+            OuterId = payment.OuterId,
+            IsSuccess = true,
+        };
+    }
+
+    private static PostProcessPaymentRequestResult PaymentTransactionMismatch()
+    {
+        return new PostProcessPaymentRequestResult
+        {
+            IsSuccess = false,
+            ErrorMessage = "The Datatrans transaction does not match the payment",
+        };
+    }
+
     private static PostProcessPaymentRequestResult PaymentDeclined(DatatransTransaction transaction, PaymentIn payment)
     {
         var error = transaction.Error != null ? JsonConvert.SerializeObject(transaction.Error) : "Invalid Datatrans response";
@@ -560,7 +643,7 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
         return status switch
         {
             "initialized" => PaymentStatus.Pending,
-            "authenticated" => PaymentStatus.Pending,
+            AuthenticatedStatus => PaymentStatus.Pending,
             "authorized" => PaymentStatus.Authorized,
             "settled" => PaymentStatus.Paid,
             "canceled" => PaymentStatus.Voided,
