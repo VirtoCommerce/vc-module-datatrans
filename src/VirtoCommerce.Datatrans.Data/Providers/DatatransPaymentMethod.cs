@@ -75,8 +75,7 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
             return PaymentAlreadyApproved(order, payment);
         }
 
-        var transactionId = request.Parameters?.Get("transactionId")
-            ?? request.Parameters?.Get("datatransTrxId");
+        var transactionId = GetCallbackTransactionId(request);
 
         if (transactionId.IsNullOrEmpty())
         {
@@ -97,23 +96,19 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
 
         if (transaction.Status is AuthenticatedStatus)
         {
-            if (!await IsPaymentTransaction(transaction, request))
+            mismatch = await CheckPaymentTransactionAsync(transaction, request);
+            if (mismatch != null)
             {
-                return PaymentTransactionMismatch(await GetPaymentTransactionMismatch(transaction, request) ?? "transaction");
+                return PaymentTransactionMismatch(mismatch);
             }
 
-            var authorizeRequest = await CreateAuthorizeRequest(transaction, request);
-            await datatransClient.AuthorizeAuthenticatedAsync(transactionId, authorizeRequest, cancellationToken);
-
-            transaction = await datatransClient.GetTransactionAsync(transactionId, cancellationToken);
+            transaction = await AuthorizeAuthenticatedAsync(transactionId, transaction, request, cancellationToken);
         }
 
-        if (IsApproved(ConvertStatus(transaction.Status)))
+        mismatch = IsApproved(ConvertStatus(transaction.Status)) ? await CheckPaymentTransactionAsync(transaction, request) : null;
+        if (mismatch != null)
         {
-            if (!await IsPaymentTransaction(transaction, request))
-            {
-                return PaymentTransactionMismatch(await GetPaymentTransactionMismatch(transaction, request) ?? "transaction");
-            }
+            return PaymentTransactionMismatch(mismatch);
         }
 
         var result = GetDatatransPostResult(transaction, order, payment);
@@ -388,6 +383,30 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
         return Task.FromResult(result);
     }
 
+    private static string GetCallbackTransactionId(PostProcessPaymentRequest request)
+    {
+        return request.Parameters?.Get("transactionId") ?? request.Parameters?.Get("datatransTrxId");
+    }
+
+    // null when the transaction matches the payment, else the name of the differing value
+    private async Task<string> CheckPaymentTransactionAsync(DatatransTransaction transaction, PostProcessPaymentRequest request)
+    {
+        if (await IsPaymentTransaction(transaction, request))
+        {
+            return null;
+        }
+
+        return await GetPaymentTransactionMismatch(transaction, request) ?? "transaction";
+    }
+
+    private async Task<DatatransTransaction> AuthorizeAuthenticatedAsync(string transactionId, DatatransTransaction transaction, PostProcessPaymentRequest request, CancellationToken cancellationToken)
+    {
+        var authorizeRequest = await CreateAuthorizeRequest(transaction, request);
+        await datatransClient.AuthorizeAuthenticatedAsync(transactionId, authorizeRequest, cancellationToken);
+
+        return await datatransClient.GetTransactionAsync(transactionId, cancellationToken);
+    }
+
     protected virtual async Task<DatatransAuthorizeAuthenticatedRequest> CreateAuthorizeRequest(DatatransTransaction transaction, PostProcessPaymentRequest request)
     {
         var order = (CustomerOrder)request.Order;
@@ -434,36 +453,51 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
 
         var currency = GetCurrency(order, payment);
         var expectedAmount = await ToMinorUnits(currency, payment.Sum);
-        var authorizedAmount = transaction.Detail?.Authorize?.Amount;
 
-        // an authenticated transaction of the payment's own initialization may still lack type, reference, amount and currency
+        // an authenticated transaction is not authorized yet; the one the payment initialized may still lack values
         var isPending = transaction.Status is AuthenticatedStatus;
-        var isInitializedByPayment = isPending && !payment.OuterId.IsNullOrEmpty() && payment.OuterId == transaction.TransactionId;
+        var isInitializedByPayment = isPending && IsInitializedByPayment(transaction, payment);
 
-        if (!(transaction.Type.EqualsIgnoreCase(PaymentTransactionType) || (isInitializedByPayment && transaction.Type.IsNullOrEmpty())))
+        if (!MatchesOrMissing(transaction.Type, PaymentTransactionType, isInitializedByPayment))
         {
             return "type";
         }
 
-        if (!(transaction.Currency.EqualsIgnoreCase(currency) || (isInitializedByPayment && transaction.Currency.IsNullOrEmpty())))
+        if (!MatchesOrMissing(transaction.Currency, currency, isInitializedByPayment))
         {
             return "currency";
         }
 
         // the reference is sent when the authenticated transaction is authorized
-        if (!(transaction.Refno == GetRefno(order) || isInitializedByPayment || (isPending && transaction.Refno.IsNullOrEmpty())))
+        if (!isInitializedByPayment && !MatchesOrMissing(transaction.Refno, GetRefno(order), isPending, StringComparison.Ordinal))
         {
             return "refno";
         }
 
-        // the amount has no null value in the model: 0 means Datatrans returned no authorized amount
-        var hasNoAmount = authorizedAmount is null || (isInitializedByPayment && authorizedAmount == 0);
-        if (!(authorizedAmount == expectedAmount || (isPending && hasNoAmount)))
+        return IsExpectedAmount(transaction.Detail?.Authorize?.Amount, expectedAmount, isPending, isInitializedByPayment) ? null : "amount";
+    }
+
+    private static bool IsInitializedByPayment(DatatransTransaction transaction, PaymentIn payment)
+    {
+        return !payment.OuterId.IsNullOrEmpty() && payment.OuterId == transaction.TransactionId;
+    }
+
+    private static bool MatchesOrMissing(string value, string expected, bool mayBeMissing, StringComparison comparison = StringComparison.OrdinalIgnoreCase)
+    {
+        return string.Equals(value, expected, comparison) || (mayBeMissing && value.IsNullOrEmpty());
+    }
+
+    // the amount has no null value in the model: 0 means Datatrans returned no authorized amount
+    private static bool IsExpectedAmount(long? authorizedAmount, long expectedAmount, bool isPending, bool isInitializedByPayment)
+    {
+        if (authorizedAmount == expectedAmount)
         {
-            return "amount";
+            return true;
         }
 
-        return null;
+        var isMissing = authorizedAmount is null || (isInitializedByPayment && authorizedAmount == 0);
+
+        return isPending && isMissing;
     }
 
     /// <summary>
