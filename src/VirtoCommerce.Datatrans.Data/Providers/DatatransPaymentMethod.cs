@@ -87,13 +87,19 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
             };
         }
 
+        var mismatch = GetTransactionMismatch(transactionId, payment);
+        if (mismatch != null)
+        {
+            return PaymentTransactionMismatch(mismatch);
+        }
+
         var transaction = await datatransClient.GetTransactionAsync(transactionId, cancellationToken);
 
         if (transaction.Status is AuthenticatedStatus)
         {
             if (!await IsPaymentTransaction(transaction, request))
             {
-                return PaymentTransactionMismatch();
+                return PaymentTransactionMismatch(await GetPaymentTransactionMismatch(transaction, request) ?? "transaction");
             }
 
             var authorizeRequest = await CreateAuthorizeRequest(transaction, request);
@@ -102,9 +108,12 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
             transaction = await datatransClient.GetTransactionAsync(transactionId, cancellationToken);
         }
 
-        if (IsApproved(ConvertStatus(transaction.Status)) && !await IsPaymentTransaction(transaction, request))
+        if (IsApproved(ConvertStatus(transaction.Status)))
         {
-            return PaymentTransactionMismatch();
+            if (!await IsPaymentTransaction(transaction, request))
+            {
+                return PaymentTransactionMismatch(await GetPaymentTransactionMismatch(transaction, request) ?? "transaction");
+            }
         }
 
         var result = GetDatatransPostResult(transaction, order, payment);
@@ -409,19 +418,61 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
     /// </summary>
     protected virtual async Task<bool> IsPaymentTransaction(DatatransTransaction transaction, PostProcessPaymentRequest request)
     {
+        return await GetPaymentTransactionMismatch(transaction, request) == null;
+    }
+
+    /// <summary>
+    /// The name of the first transaction value that does not match the payment, or null when it matches.
+    /// An authorized or settled transaction must carry the payment type, the order's reference and the payment's
+    /// amount and currency. An authenticated (Secure Fields, 3-D Secure) transaction is not authorized yet: when the
+    /// payment holds the transaction it initialized, values Datatrans does not return yet are not compared.
+    /// </summary>
+    protected virtual async Task<string> GetPaymentTransactionMismatch(DatatransTransaction transaction, PostProcessPaymentRequest request)
+    {
         var order = (CustomerOrder)request.Order;
         var payment = (PaymentIn)request.Payment;
 
         var currency = GetCurrency(order, payment);
+        var expectedAmount = await ToMinorUnits(currency, payment.Sum);
         var authorizedAmount = transaction.Detail?.Authorize?.Amount;
-        var isAuthenticated = transaction.Status is AuthenticatedStatus;
 
-        var isPayment = transaction.Type.EqualsIgnoreCase(PaymentTransactionType);
-        var isSameCurrency = transaction.Currency.EqualsIgnoreCase(currency);
-        var isSameRefno = transaction.Refno == GetRefno(order) || (isAuthenticated && transaction.Refno.IsNullOrEmpty());
-        var isSameAmount = authorizedAmount == await ToMinorUnits(currency, payment.Sum) || (isAuthenticated && authorizedAmount is null);
+        // an authenticated transaction of the payment's own initialization may still lack type, reference, amount and currency
+        var isPending = transaction.Status is AuthenticatedStatus;
+        var isInitializedByPayment = isPending && !payment.OuterId.IsNullOrEmpty() && payment.OuterId == transaction.TransactionId;
 
-        return isPayment && isSameCurrency && isSameRefno && isSameAmount;
+        if (!(transaction.Type.EqualsIgnoreCase(PaymentTransactionType) || (isInitializedByPayment && transaction.Type.IsNullOrEmpty())))
+        {
+            return "type";
+        }
+
+        if (!(transaction.Currency.EqualsIgnoreCase(currency) || (isInitializedByPayment && transaction.Currency.IsNullOrEmpty())))
+        {
+            return "currency";
+        }
+
+        // the reference is sent when the authenticated transaction is authorized
+        if (!(transaction.Refno == GetRefno(order) || isInitializedByPayment || (isPending && transaction.Refno.IsNullOrEmpty())))
+        {
+            return "refno";
+        }
+
+        // the amount has no null value in the model: 0 means Datatrans returned no authorized amount
+        var hasNoAmount = authorizedAmount is null || (isInitializedByPayment && authorizedAmount == 0);
+        if (!(authorizedAmount == expectedAmount || (isPending && hasNoAmount)))
+        {
+            return "amount";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// A payment holds the transaction its initialization created (payment.OuterId); a callback that names another
+    /// transaction is refused. Payments created before the transaction was stored are checked by the transaction values only.
+    /// </summary>
+    protected virtual string GetTransactionMismatch(string transactionId, PaymentIn payment)
+    {
+        return payment.OuterId.IsNullOrEmpty() || payment.OuterId == transactionId ? null : "transaction";
     }
 
     #endregion
@@ -584,12 +635,12 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
         };
     }
 
-    private static PostProcessPaymentRequestResult PaymentTransactionMismatch()
+    private static PostProcessPaymentRequestResult PaymentTransactionMismatch(string mismatch)
     {
         return new PostProcessPaymentRequestResult
         {
             IsSuccess = false,
-            ErrorMessage = "The Datatrans transaction does not match the payment",
+            ErrorMessage = $"The Datatrans transaction does not match the payment ({mismatch})",
         };
     }
 

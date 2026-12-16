@@ -193,6 +193,97 @@ public class DatatransPaymentMethodPostProcessTests
         _clientMock.Verify(x => x.AuthorizeAuthenticatedAsync(It.IsAny<string>(), It.IsAny<DatatransAuthorizeAuthenticatedRequest>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Theory]
+    [InlineData(0L, CurrencyCode, "payment", null)]
+    [InlineData(0L, null, null, null)]
+    [InlineData(PaymentSumMinor, CurrencyCode, "payment", "261215161020843348")]
+    public async Task PostProcess_SecureFieldsTransactionOfThePayment_IsAuthorized(long amount, string currency, string type, string refno)
+    {
+        // Arrange: Secure Fields initializes the transaction without a reference; before authorization Datatrans
+        // may return no authorized amount (0 in the model), currency, type or reference
+        var request = CreateRequest();
+        Payment(request).OuterId = TransactionId;
+        DatatransAuthorizeAuthenticatedRequest authorizeRequest = null;
+
+        _clientMock
+            .SetupSequence(x => x.GetTransactionAsync(TransactionId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateTransaction("authenticated", amount: amount, currency: currency, refno: refno, type: type))
+            .ReturnsAsync(CreateTransaction("authorized"));
+        _clientMock
+            .Setup(x => x.AuthorizeAuthenticatedAsync(TransactionId, It.IsAny<DatatransAuthorizeAuthenticatedRequest>(), It.IsAny<CancellationToken>()))
+            .Callback<string, DatatransAuthorizeAuthenticatedRequest, CancellationToken>((_, x, _) => authorizeRequest = x)
+            .ReturnsAsync(new DatatransAuthorizeResponse());
+
+        // Act
+        var result = await CreateMethod().PostProcessPaymentAsync(request, TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.True(result.IsSuccess, result.ErrorMessage);
+        Assert.Equal(PaymentStatus.Authorized, Payment(request).PaymentStatus);
+        Assert.Equal(PaymentSumMinor, authorizeRequest.Amount);
+        Assert.Equal(OrderNumber, authorizeRequest.Refno);
+    }
+
+    [Fact]
+    public async Task PostProcess_TransactionOtherThanTheInitializedOne_IsRejected()
+    {
+        // Arrange: the payment holds the transaction its initialization created; the callback names another one
+        var request = CreateRequest();
+        Payment(request).OuterId = "260101110000000009";
+        SetupTransaction(CreateTransaction("settled"));
+
+        // Act
+        var result = await CreateMethod().PostProcessPaymentAsync(request, TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.False(result.IsSuccess);
+        Assert.Contains("(transaction)", result.ErrorMessage);
+        Assert.Equal(PaymentStatus.Pending, Payment(request).PaymentStatus);
+        Assert.Equal("260101110000000009", Payment(request).OuterId);
+        _clientMock.Verify(x => x.GetTransactionAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task PostProcess_SecureFieldsTransactionWithAnotherAmount_IsNotAuthorized()
+    {
+        // Arrange
+        var request = CreateRequest();
+        Payment(request).OuterId = TransactionId;
+        SetupTransaction(CreateTransaction("authenticated", amount: 100, refno: null));
+
+        // Act
+        var result = await CreateMethod().PostProcessPaymentAsync(request, TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.False(result.IsSuccess);
+        Assert.Contains("(amount)", result.ErrorMessage);
+        _clientMock.Verify(x => x.AuthorizeAuthenticatedAsync(It.IsAny<string>(), It.IsAny<DatatransAuthorizeAuthenticatedRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task PostProcess_SecureFieldsTransactionAuthorizedForAnotherAmount_IsRejected()
+    {
+        // Arrange: after authorization every value is checked again
+        var request = CreateRequest();
+        Payment(request).OuterId = TransactionId;
+
+        _clientMock
+            .SetupSequence(x => x.GetTransactionAsync(TransactionId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateTransaction("authenticated", amount: 0, refno: null))
+            .ReturnsAsync(CreateTransaction("authorized", amount: 100));
+        _clientMock
+            .Setup(x => x.AuthorizeAuthenticatedAsync(TransactionId, It.IsAny<DatatransAuthorizeAuthenticatedRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new DatatransAuthorizeResponse());
+
+        // Act
+        var result = await CreateMethod().PostProcessPaymentAsync(request, TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.False(result.IsSuccess);
+        Assert.Contains("(amount)", result.ErrorMessage);
+        Assert.False(Payment(request).IsApproved);
+    }
+
     [Fact]
     public async Task PostProcess_FailedTransaction_DeclinesThePayment()
     {
