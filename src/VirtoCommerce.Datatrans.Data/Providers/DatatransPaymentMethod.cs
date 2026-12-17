@@ -367,6 +367,9 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
 
         if (result.IsSuccess)
         {
+            // the caller stores the OuterId with the payment: the callback must name this transaction
+            result.OuterId = initResponse.TransactionId;
+
             var isLightbox = IsLightboxMode();
 
             result.PublicParameters = new()
@@ -423,7 +426,7 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
     /// <summary>
     /// The merchant reference (refno) that binds a Datatrans transaction to the order.
     /// It is sent when the transaction is initialized (Lightbox) or authorized (Secure Fields)
-    /// and must match before a transaction approves the payment.
+    /// and must match before a transaction other than the one the payment initialized approves the payment.
     /// </summary>
     protected virtual string GetRefno(CustomerOrder order)
     {
@@ -442,9 +445,11 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
 
     /// <summary>
     /// The name of the first transaction value that does not match the payment, or null when it matches.
-    /// An authorized or settled transaction must carry the payment type, the order's reference and the payment's
-    /// amount and currency. An authenticated (Secure Fields, 3-D Secure) transaction is not authorized yet: when the
-    /// payment holds the transaction it initialized, values Datatrans does not return yet are not compared.
+    /// An authorized or settled transaction must carry the payment type and the payment's amount and currency.
+    /// The transaction the payment initialized (payment.OuterId) is bound to the payment by its id; any other one
+    /// must carry the order's reference. Secure Fields initializes a transaction without a reference, so Datatrans
+    /// may report a reference of its own for it. An authenticated (Secure Fields, 3-D Secure) transaction is not
+    /// authorized yet: when the payment initialized it, values Datatrans does not return yet are not compared.
     /// </summary>
     protected virtual async Task<string> GetPaymentTransactionMismatch(DatatransTransaction transaction, PostProcessPaymentRequest request)
     {
@@ -454,27 +459,28 @@ public class DatatransPaymentMethod(IDatatransClient datatransClient, ICurrencyS
         var currency = GetCurrency(order, payment);
         var expectedAmount = await ToMinorUnits(currency, payment.Sum);
 
+        var isInitializedByPayment = IsInitializedByPayment(transaction, payment);
+
         // an authenticated transaction is not authorized yet; the one the payment initialized may still lack values
         var isPending = transaction.Status is AuthenticatedStatus;
-        var isInitializedByPayment = isPending && IsInitializedByPayment(transaction, payment);
+        var mayLackValues = isPending && isInitializedByPayment;
 
-        if (!MatchesOrMissing(transaction.Type, PaymentTransactionType, isInitializedByPayment))
+        if (!MatchesOrMissing(transaction.Type, PaymentTransactionType, mayLackValues))
         {
             return "type";
         }
 
-        if (!MatchesOrMissing(transaction.Currency, currency, isInitializedByPayment))
+        if (!MatchesOrMissing(transaction.Currency, currency, mayLackValues))
         {
             return "currency";
         }
 
-        // the reference is sent when the authenticated transaction is authorized
         if (!isInitializedByPayment && !MatchesOrMissing(transaction.Refno, GetRefno(order), isPending, StringComparison.Ordinal))
         {
             return "refno";
         }
 
-        return IsExpectedAmount(transaction.Detail?.Authorize?.Amount, expectedAmount, isPending, isInitializedByPayment) ? null : "amount";
+        return IsExpectedAmount(transaction.Detail?.Authorize?.Amount, expectedAmount, isPending, mayLackValues) ? null : "amount";
     }
 
     private static bool IsInitializedByPayment(DatatransTransaction transaction, PaymentIn payment)

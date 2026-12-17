@@ -224,6 +224,48 @@ public class DatatransPaymentMethodPostProcessTests
         Assert.Equal(OrderNumber, authorizeRequest.Refno);
     }
 
+    [Theory]
+    [InlineData("MDm6zHBNh")]
+    [InlineData(null)]
+    public async Task PostProcess_SecureFieldsTransactionOfThePayment_WithItsOwnReference_IsAuthorized(string datatransRefno)
+    {
+        // Arrange: Secure Fields initializes the transaction without a reference, so Datatrans may assign its own one
+        // and keep it after authorization; the transaction the payment initialized is bound by its id
+        var request = CreateRequest();
+        Payment(request).OuterId = TransactionId;
+
+        _clientMock
+            .SetupSequence(x => x.GetTransactionAsync(TransactionId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateTransaction("authenticated", amount: 0, refno: datatransRefno))
+            .ReturnsAsync(CreateTransaction("authorized", refno: datatransRefno));
+        _clientMock
+            .Setup(x => x.AuthorizeAuthenticatedAsync(TransactionId, It.IsAny<DatatransAuthorizeAuthenticatedRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new DatatransAuthorizeResponse());
+
+        // Act
+        var result = await CreateMethod().PostProcessPaymentAsync(request, TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.True(result.IsSuccess, result.ErrorMessage);
+        Assert.Equal(PaymentStatus.Authorized, Payment(request).PaymentStatus);
+    }
+
+    [Fact]
+    public async Task PostProcess_AuthenticatedTransactionWithAnotherReference_WithoutStoredTransaction_IsRejected()
+    {
+        // Arrange: a payment that holds no transaction is bound by the order's reference only
+        var request = CreateRequest();
+        SetupTransaction(CreateTransaction("authenticated", amount: 0, refno: "MDm6zHBNh"));
+
+        // Act
+        var result = await CreateMethod().PostProcessPaymentAsync(request, TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.False(result.IsSuccess);
+        Assert.Contains("(refno)", result.ErrorMessage);
+        _clientMock.Verify(x => x.AuthorizeAuthenticatedAsync(It.IsAny<string>(), It.IsAny<DatatransAuthorizeAuthenticatedRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Fact]
     public async Task PostProcess_TransactionOtherThanTheInitializedOne_IsRejected()
     {
