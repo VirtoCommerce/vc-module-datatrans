@@ -100,6 +100,10 @@ In Lightbox mode, the customer clicks a "Pay" button and a Datatrans popup overl
 
 For more details, see the [Datatrans Lightbox documentation](https://docs.datatrans.ch/docs/redirect-lightbox).
 
+### Transaction check
+
+A payment stores the Datatrans transaction its initialization created: the module returns it as the `OuterId` of the initialization result, and the caller saves it with the payment. Post-processing then accepts only that transaction. Before a transaction approves the payment, it must be a payment transaction with exactly the payment's amount and currency. A payment that stores no transaction (for example, one initialized before this check) accepts only a transaction with the order number as its reference. Secure Fields initializes a transaction without a reference, so Datatrans may report a reference of its own for it; the stored transaction id binds it to the payment. A Secure Fields transaction that is still authenticated (3-D Secure done, not authorized yet) may lack these values; the module authorizes it with the order number and the payment amount and then checks it again. A refused transaction returns "The Datatrans transaction does not match the payment" with the name of the value that differs.
+
 ## Localization
 
 **Lightbox** localizes its UI via the Datatrans `language` request parameter on `POST /v1/transactions`. See the [Datatrans language-support docs](https://docs.datatrans.ch/docs/redirect-lightbox#language-support) for the full list of supported codes.
